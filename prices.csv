@@ -1,0 +1,8 @@
+model,input_per_mtok,output_per_mtok,cache_read_per_mtok,cache_create_5m_per_mtok,cache_create_1h_per_mtok
+claude-opus-4-7,15.00,75.00,1.50,18.75,30.00
+claude-opus-4-6,15.00,75.00,1.50,18.75,30.00
+claude-opus-4-5,15.00,75.00,1.50,18.75,30.00
+claude-sonnet-4-6,3.00,15.00,0.30,3.75,6.00
+claude-sonnet-4-5,3.00,15.00,0.30,3.75,6.00
+claude-haiku-4-5-20251001,1.00,5.00,0.10,1.25,2.00
+claude-haiku-4-5,1.00,5.00,0.10,1.25,2.00
