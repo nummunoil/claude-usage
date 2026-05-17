@@ -1,4 +1,3 @@
-"""Parse Claude Code JSONL transcripts."""
 from __future__ import annotations
 
 import json
@@ -19,7 +18,7 @@ class ParsedFile:
 
 
 def _iter_lines(path: Path) -> Iterable[dict]:
-    with path.open() as fh:
+    with path.open(encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -31,11 +30,6 @@ def _iter_lines(path: Path) -> Iterable[dict]:
 
 
 def parse_file(path: Path) -> ParsedFile:
-    """Parse one JSONL session file. Streams the file once.
-
-    Tracks current permission_mode (from user message headers) and tags each
-    tool_use with the mode active at parse time.
-    """
     out = ParsedFile()
     current_permission_mode: str | None = None
 
@@ -49,8 +43,7 @@ def parse_file(path: Path) -> ParsedFile:
         if cwd and not out.project_path:
             out.project_path = cwd
 
-        # permission mode tracking (appears on user messages)
-        if t == "user" and "permissionMode" in d:
+        if t == "user" and "permissionMode" in d and not d.get("isSidechain"):
             current_permission_mode = d.get("permissionMode")
 
         ts = d.get("timestamp")
@@ -123,7 +116,13 @@ def parse_file(path: Path) -> ParsedFile:
                         continue
                     tu_id = c.get("tool_use_id")
                     inner = c.get("content")
-                    if tu_id and inner == "User rejected tool use":
+                    # Substring match — wording may drift across CLI versions.
+                    if (
+                        tu_id
+                        and c.get("is_error")
+                        and isinstance(inner, str)
+                        and "tool use was rejected" in inner
+                    ):
                         out.rejected_tool_use_ids.add(tu_id)
 
         elif t == "system" and d.get("subtype") == "turn_duration":
@@ -137,7 +136,6 @@ def parse_file(path: Path) -> ParsedFile:
                 }
             )
 
-    # apply rejection flags
     if out.rejected_tool_use_ids:
         for tu in out.tool_uses:
             if tu["tool_use_id"] in out.rejected_tool_use_ids:

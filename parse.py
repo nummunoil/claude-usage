@@ -1,20 +1,13 @@
 #!/usr/bin/env python3
-"""Incremental sync of Claude Code JSONL transcripts into DuckDB.
-
-Skips files whose mtime hasn't changed since last parse. Runs full re-parse of a
-file on change (cheap since they are small) and upserts rows by primary key.
-"""
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import glob
-import os
 import sys
 import time
 from pathlib import Path
 
-# allow running as `python parse.py` from project root
 sys.path.insert(0, str(Path(__file__).parent))
 
 from lib.db import connect
@@ -53,9 +46,8 @@ def sync(db_path: Path, claude_home: Path, force: bool = False, verbose: bool = 
 
         parsed = parse_file(fp)
 
-        # upsert: delete-then-insert per file (simplest, primary keys handle it)
         if parsed.messages:
-            conn.execute("DELETE FROM messages WHERE uuid IN (SELECT uuid FROM messages WHERE session_id = ?)",
+            conn.execute("DELETE FROM messages WHERE session_id = ?",
                          [parsed.session_id])
             conn.executemany(
                 """INSERT OR REPLACE INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -124,12 +116,11 @@ def sync(db_path: Path, claude_home: Path, force: bool = False, verbose: bool = 
 
 
 def main():
+    from lib.config import claude_home, db_path
+
     ap = argparse.ArgumentParser()
-    ap.add_argument("--db", default=os.environ.get("DB_PATH", "data/usage.duckdb"))
-    ap.add_argument(
-        "--claude-home",
-        default=os.environ.get("CLAUDE_HOME", str(Path.home() / ".claude")),
-    )
+    ap.add_argument("--db", default=str(db_path()))
+    ap.add_argument("--claude-home", default=str(claude_home()))
     ap.add_argument("--force", action="store_true", help="re-parse all files")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()

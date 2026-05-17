@@ -1,14 +1,6 @@
-"""Streamlit dashboard for personal Claude Code usage.
-
-Run:
-    streamlit run app.py
-"""
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
@@ -17,10 +9,14 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from lib.config import claude_home, db_path
 from lib.db import connect, reset_prices
+from lib.i18n import LANGS, get_lang, set_lang, t
 from lib.pricing import costed_messages_view, load_prices_csv, unpriced_models
+from parse import sync as parse_sync
 from lib.queries import (
     Filters,
+    approvals_by_day,
     by_model,
     by_project,
     daily_active_hours,
@@ -36,16 +32,20 @@ from lib.queries import (
     sessions_table,
     tool_calls_by_day,
     totals,
+    turn_durations,
 )
 
 PROJECT_ROOT = Path(__file__).parent
-DB_PATH = PROJECT_ROOT / "data" / "usage.duckdb"
+DB_PATH = db_path()
+CLAUDE_HOME = claude_home()
 PRICES_CSV = PROJECT_ROOT / "prices.csv"
 
 st.set_page_config(page_title="Claude Code usage", layout="wide", page_icon="📊")
 
+if "_lang" not in st.session_state:
+    st.session_state["_lang"] = get_lang()
 
-# ---------- connection & price refresh (cached per session) ----------
+
 
 @st.cache_resource
 def get_conn() -> duckdb.DuckDBPyConnection:
@@ -54,7 +54,6 @@ def get_conn() -> duckdb.DuckDBPyConnection:
 
 
 def refresh_view(conn: duckdb.DuckDBPyConnection) -> None:
-    """Re-load prices.csv and rebuild the priced view. Cheap; safe to call often."""
     rows = load_prices_csv(PRICES_CSV)
     reset_prices(conn, rows)
     costed_messages_view(conn)
@@ -62,7 +61,7 @@ def refresh_view(conn: duckdb.DuckDBPyConnection) -> None:
 
 def project_label(path: str | None, max_len: int = 32) -> str:
     if not path:
-        return "(unknown)"
+        return t("label.unknown")
     name = Path(path).name or path
     return name if len(name) <= max_len else "…" + name[-(max_len - 1):]
 
@@ -75,132 +74,177 @@ def fmt_int(x: int | float) -> str:
     return f"{int(x):,}"
 
 
-def fmt_hours(seconds_or_hours: float, is_hours: bool = True) -> str:
-    h = seconds_or_hours if is_hours else seconds_or_hours / 3600
-    if h >= 1:
-        return f"{h:,.1f} h"
-    return f"{h*60:,.0f} m"
+def _daily_xaxis(fig, days_series=None) -> None:
+    # For short spans, force whole-day ticks so sub-day auto-ticks don't
+    # render the same date twice under tickformat="%Y-%m-%d".
+    fig.update_xaxes(type="date", tickformat="%Y-%m-%d")
+    if days_series is None:
+        return
+    days = sorted(pd.to_datetime(pd.Series(days_series)).dt.normalize().unique())
+    if not days:
+        return
+    span_days = (pd.Timestamp(days[-1]) - pd.Timestamp(days[0])).days + 1
+    if span_days <= 14:
+        fig.update_xaxes(
+            range=[pd.Timestamp(days[0]) - pd.Timedelta("12h"),
+                   pd.Timestamp(days[-1]) + pd.Timedelta("12h")],
+            dtick=86400000.0,
+        )
 
-
-# ---------- sidebar ----------
 
 def render_sidebar(conn) -> tuple[Filters, dict]:
-    st.sidebar.title("Claude Code usage")
+    st.sidebar.title(t("app.title"))
 
-    # ----- refresh button (phase 8) -----
+    lang_codes = list(LANGS.keys())
+    chosen = st.sidebar.radio(
+        t("sidebar.lang"),
+        options=lang_codes,
+        format_func=lambda c: LANGS[c],
+        index=lang_codes.index(st.session_state["_lang"]),
+        horizontal=True,
+        key="_lang_radio",
+        label_visibility="collapsed",
+    )
+    if chosen != st.session_state["_lang"]:
+        st.session_state["_lang"] = chosen
+        set_lang(chosen)
+        st.rerun()
+
     sync_msg_slot = st.sidebar.empty()
-    if st.sidebar.button("↻ Refresh data", width="stretch"):
-        with st.spinner("Parsing transcripts…"):
-            result = subprocess.run(
-                [sys.executable, str(PROJECT_ROOT / "parse.py")],
-                capture_output=True,
-                text=True,
-                cwd=str(PROJECT_ROOT),
-            )
-        last_line = (result.stdout.strip().splitlines() or [""])[-1]
-        sync_msg_slot.info(last_line or result.stderr[:200] or "done")
-        # invalidate cached resources / re-fetch dimension lists
-        st.cache_data.clear()
+    if st.sidebar.button(t("sidebar.refresh"), width="stretch"):
+        with st.spinner(t("sidebar.parsing")):
+            try:
+                stats = parse_sync(
+                    db_path=DB_PATH,
+                    claude_home=CLAUDE_HOME,
+                    verbose=False,
+                )
+                msg = t("sidebar.sync_result", **stats)
+            except Exception as e:
+                msg = t("sidebar.sync_error", e=e)
+        sync_msg_slot.info(msg)
+        st.session_state.pop("_date_range", None)
+        st.session_state.pop("_last_dr", None)
 
-    # always refresh view (cheap) so prices.csv edits take effect
     refresh_view(conn)
 
-    # ----- date range -----
     min_d, max_d = date_bounds(conn)
     today = date.today()
     if min_d is None:
-        st.sidebar.warning("No data yet. Click Refresh.")
+        st.sidebar.warning(t("sidebar.no_data"))
         return Filters(date_from=today - timedelta(days=29), date_to=today), {"unpriced": []}
     default_to = max_d
     default_from = max(min_d, max_d - timedelta(days=29))
 
+    min_v = min(min_d, today - timedelta(days=365))
+    max_v = max(max_d, today)
+
+    # Preset must update session_state before the widget renders.
+    if "_date_override" in st.session_state:
+        st.session_state["_date_range"] = st.session_state.pop("_date_override")
+    elif "_date_range" not in st.session_state:
+        st.session_state["_date_range"] = (default_from, default_to)
+    stored = st.session_state["_date_range"]
+    if not isinstance(stored, tuple) or not stored or any(d < min_v or d > max_v for d in stored):
+        st.session_state["_date_range"] = (default_from, default_to)
+
     dr = st.sidebar.date_input(
-        "Date range",
-        value=(default_from, default_to),
-        min_value=min_d,
-        max_value=max_d,
+        t("sidebar.date_range"),
+        min_value=min_v,
+        max_value=max_v,
+        key="_date_range",
     )
+    # Mid-selection returns a 1-tuple; keep the previous valid range.
     if isinstance(dr, tuple) and len(dr) == 2:
         date_from, date_to = dr
+        st.session_state["_last_dr"] = (date_from, date_to)
+    elif "_last_dr" in st.session_state:
+        date_from, date_to = st.session_state["_last_dr"]
     else:
         date_from, date_to = default_from, default_to
 
-    # quick presets
-    cols = st.sidebar.columns(4)
     presets = {"7d": 6, "30d": 29, "90d": 89, "MTD": None}
-    for col, (label, days) in zip(cols, presets.items()):
-        if col.button(label, width="stretch", key=f"preset_{label}"):
-            end = max_d
-            if label == "MTD":
-                start = end.replace(day=1)
-            else:
-                start = end - timedelta(days=days)
-            st.session_state["_date_override"] = (max(start, min_d), end)
-            st.rerun()
-    if "_date_override" in st.session_state:
-        date_from, date_to = st.session_state.pop("_date_override")
+    preset_items = list(presets.items())
+    for row_items in [preset_items[:2], preset_items[2:]]:
+        for col, (label, days) in zip(st.sidebar.columns(2), row_items):
+            if col.button(label, width="stretch", key=f"preset_{label}"):
+                end = max_d
+                if label == "MTD":
+                    start = end.replace(day=1)
+                else:
+                    start = end - timedelta(days=days)
+                st.session_state["_date_override"] = (start, end)
+                st.rerun()
 
-    # ----- project / model -----
+    all_label = t("sidebar.all")
     projects = distinct_projects(conn)
-    project_options = ["(all)"] + projects
-    project_labels = {"(all)": "(all)"} | {p: project_label(p, 40) for p in projects}
+    project_options = [all_label] + projects
+    project_labels = {all_label: all_label} | {p: project_label(p, 40) for p in projects}
     project_sel = st.sidebar.selectbox(
-        "Project",
+        t("sidebar.project"),
         project_options,
         index=0,
         format_func=lambda p: project_labels.get(p, p),
     )
     models = distinct_models(conn)
-    model_sel = st.sidebar.selectbox("Model", ["(all)"] + models, index=0)
+    model_sel = st.sidebar.selectbox(
+        t("sidebar.model"),
+        [all_label] + models,
+        index=0,
+        format_func=lambda m: m if m == all_label else m.replace("claude-", "").replace("-20", " · 20"),
+    )
 
-    # ----- footer info -----
     n_files = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
     last_parsed = conn.execute(
         "SELECT MAX(last_parsed_at) FROM files"
     ).fetchone()[0]
+    if last_parsed:
+        last_parsed_str = last_parsed.astimezone().strftime("%Y-%m-%d %H:%M")
+    else:
+        last_parsed_str = t("sidebar.never")
     st.sidebar.markdown("---")
     st.sidebar.caption(
-        f"{n_files} session files indexed  \n"
-        f"Last sync: {last_parsed or 'never'}"
+        t("sidebar.indexed", n=n_files)
+        + "  \n"
+        + t("sidebar.last_sync", ts=last_parsed_str)
     )
     unpriced = unpriced_models(conn)
     if unpriced:
-        st.sidebar.caption(f"⚠ Unpriced models: {', '.join(unpriced)} — edit prices.csv")
+        st.sidebar.caption(t("sidebar.unpriced", m=", ".join(unpriced)))
 
     f = Filters(
         date_from=date_from,
         date_to=date_to,
-        project=None if project_sel == "(all)" else project_sel,
-        model=None if model_sel == "(all)" else model_sel,
+        project=None if project_sel == all_label else project_sel,
+        model=None if model_sel == all_label else model_sel,
     )
     return f, {"unpriced": unpriced, "date_from": date_from, "date_to": date_to}
 
 
-# ---------- tabs ----------
 
 def tab_overview(conn, f: Filters):
-    t = totals(conn, f)
+    tot = totals(conn, f)
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Cost", fmt_usd(t["cost_usd"]))
-    c2.metric("Total tokens", fmt_int(t["total_tokens"]))
-    c3.metric("Sessions", fmt_int(t["session_count"]))
-    cache_pct = (t["cache_read"] / t["input_side_tokens"] * 100) if t["input_side_tokens"] else 0
-    c4.metric("Cache hit", f"{cache_pct:.1f}%",
-              help="cache_read ÷ (input + cache_read + cache_create)")
+    c1.metric(t("metric.cost"), fmt_usd(tot["cost_usd"]))
+    c2.metric(t("metric.total_tokens"), fmt_int(tot["total_tokens"]))
+    c3.metric(t("metric.sessions"), fmt_int(tot["session_count"]))
+    cache_pct = (tot["cache_read"] / tot["input_side_tokens"] * 100) if tot["input_side_tokens"] else 0
+    c4.metric(t("metric.cache_hit"), f"{cache_pct:.1f}%",
+              help=t("metric.cache_hit_help"))
 
     df = daily_cost_by_model(conn, f)
     if df.empty:
-        st.info("No data in range.")
+        st.info(t("label.no_data_range"))
         return
     df["day"] = pd.to_datetime(df["day"])
     fig = px.bar(df, x="day", y="cost_usd", color="model",
-                 title="Cost per day by model",
-                 labels={"cost_usd": "USD", "day": ""})
+                 title=t("chart.cost_per_day_by_model"),
+                 labels={"cost_usd": t("label.usd"), "day": ""})
     fig.update_layout(height=380, legend_title="")
+    _daily_xaxis(fig, df["day"])
     st.plotly_chart(fig, width="stretch")
 
-    # cache hit rate gauge
     fig2 = go.Figure(go.Indicator(
         mode="gauge+number",
         value=cache_pct,
@@ -210,54 +254,69 @@ def tab_overview(conn, f: Filters):
                "steps": [{"range": [0, 50], "color": "#fce8d4"},
                          {"range": [50, 80], "color": "#fef3c7"},
                          {"range": [80, 100], "color": "#d1fae5"}]},
-        title={"text": "Cache hit rate"},
+        title={"text": t("chart.cache_hit_rate")},
     ))
     fig2.update_layout(height=280, margin=dict(l=20, r=20, t=40, b=20))
     st.plotly_chart(fig2, width="stretch")
 
 
 def tab_time(conn, f: Filters):
-    idle = st.slider("Idle gap threshold (minutes)", 1, 30, 5,
-                     help="A gap between messages larger than this is treated as idle and excluded from active time.")
+    idle = st.slider(t("label.idle_slider"), 1, 30, 5, help=t("label.idle_help"))
     df = daily_active_hours(conn, f, idle_gap_minutes=idle)
     if df.empty:
-        st.info("No data.")
+        st.info(t("label.no_data"))
         return
 
     df["day"] = pd.to_datetime(df["day"])
     df_long = df.melt(id_vars="day", value_vars=["active_hours", "wall_hours"],
                       var_name="kind", value_name="hours")
+    kind_map = {"active_hours": t("tt.active_hours"), "wall_hours": t("tt.wall_hours")}
+    df_long["kind"] = df_long["kind"].map(kind_map)
     fig = px.bar(df_long, x="day", y="hours", color="kind",
                  barmode="group",
-                 labels={"hours": "hours", "day": ""},
-                 title="Active vs wall-clock hours per day",
-                 color_discrete_map={"active_hours": "#4c78a8", "wall_hours": "#c7d3e0"})
+                 labels={"hours": t("label.hours"), "day": ""},
+                 title=t("chart.active_vs_wall"),
+                 color_discrete_map={kind_map["active_hours"]: "#4c78a8",
+                                     kind_map["wall_hours"]: "#c7d3e0"})
     fig.update_layout(height=360, legend_title="")
+    _daily_xaxis(fig, df_long["day"])
     st.plotly_chart(fig, width="stretch")
 
-    # heatmap
     h = hour_of_day_heatmap(conn, f)
-    dow_labels = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    dow_labels = [t(f"dow.{d}") for d in ("sun", "mon", "tue", "wed", "thu", "fri", "sat")]
     grid = pd.DataFrame(0, index=range(7), columns=range(24))
     for _, row in h.iterrows():
         grid.at[int(row["dow"]), int(row["hour"])] = int(row["messages"])
     fig2 = px.imshow(
         grid.values,
-        labels=dict(x="Hour of day", y="Day of week", color="Messages"),
+        labels=dict(x=t("label.hour_of_day"), y=t("label.day_of_week"), color=t("label.messages")),
         x=list(range(24)),
         y=dow_labels,
         aspect="auto",
         color_continuous_scale="Blues",
     )
-    fig2.update_layout(title="When you work (messages by hour × weekday)", height=320)
+    fig2.update_layout(title=t("chart.when_you_work"), height=320)
     st.plotly_chart(fig2, width="stretch")
 
-    # today timeline
-    today = f.date_to or date.today()
-    st.subheader(f"Sessions on {today}")
-    tl = session_timeline(conn, f, today)
+    default_day = f.date_to or date.today()
+    min_day = f.date_from or default_day
+    max_day = f.date_to or default_day
+    if "_timeline_day" not in st.session_state:
+        st.session_state["_timeline_day"] = default_day
+    else:
+        stored = st.session_state["_timeline_day"]
+        if not isinstance(stored, date) or stored < min_day or stored > max_day:
+            st.session_state["_timeline_day"] = default_day
+    selected_day = st.date_input(
+        t("label.timeline_day"),
+        min_value=min_day,
+        max_value=max_day,
+        key="_timeline_day",
+    )
+    st.subheader(t("chart.sessions_on", date=selected_day))
+    tl = session_timeline(conn, f, selected_day)
     if tl.empty:
-        st.caption("No sessions today.")
+        st.caption(t("label.no_sessions_on_day", date=selected_day))
     else:
         tl["start_ts"] = pd.to_datetime(tl["start_ts"])
         tl["end_ts"] = pd.to_datetime(tl["end_ts"])
@@ -268,28 +327,43 @@ def tab_time(conn, f: Filters):
         fig3.update_layout(height=max(220, 40 * len(tl)), showlegend=False)
         st.plotly_chart(fig3, width="stretch")
 
-    # duration histogram
     sd = session_duration_histogram(conn, f)
     if not sd.empty:
         fig4 = px.histogram(sd, x="duration_minutes", nbins=40,
-                            title="Session duration distribution (minutes)")
+                            title=t("chart.duration_dist"))
         fig4.update_layout(height=300)
         st.plotly_chart(fig4, width="stretch")
+
+    # Turn durations have no model linkage — skip the chart when a model
+    # filter is active to avoid showing data that ignores the filter.
+    if f.model is None:
+        td = turn_durations(conn, f)
+        if not td.empty:
+            p50 = td["duration_sec"].median()
+            p95 = td["duration_sec"].quantile(0.95)
+            fig5 = px.histogram(td, x="duration_sec", nbins=40,
+                                title=t("chart.turn_duration_dist"))
+            fig5.update_layout(height=300)
+            st.plotly_chart(fig5, width="stretch")
+            st.caption(t("label.turn_summary", p50=f"{p50:.1f}", p95=f"{p95:.1f}", n=len(td)))
 
 
 def tab_projects(conn, f: Filters):
     df = by_project(conn, f)
     if df.empty:
-        st.info("No data.")
+        st.info(t("label.no_data"))
         return
     df_disp = df.copy()
     df_disp["project"] = df_disp["project_path"].apply(lambda p: project_label(p, 40))
     df_disp = df_disp[["project", "cost_usd", "tokens", "messages", "sessions", "project_path"]]
-    df_disp.columns = ["project", "cost (USD)", "tokens", "messages", "sessions", "full path"]
+    df_disp.columns = [
+        t("col.project"), t("col.cost_usd"), t("col.tokens"),
+        t("col.messages"), t("col.sessions"), t("col.full_path"),
+    ]
     st.dataframe(df_disp, width="stretch", hide_index=True,
                  column_config={
-                     "cost (USD)": st.column_config.NumberColumn(format="$%.2f"),
-                     "tokens": st.column_config.NumberColumn(format="%d"),
+                     t("col.cost_usd"): st.column_config.NumberColumn(format="$%.2f"),
+                     t("col.tokens"): st.column_config.NumberColumn(format="%d"),
                  })
 
     daily = daily_cost_by_project(conn, f)
@@ -298,26 +372,34 @@ def tab_projects(conn, f: Filters):
     daily["day"] = pd.to_datetime(daily["day"])
     daily["project"] = daily["project_path"].apply(lambda p: project_label(p, 28))
     fig = px.bar(daily, x="day", y="cost_usd", color="project",
-                 title="Daily cost by project",
-                 labels={"cost_usd": "USD", "day": ""})
+                 title=t("chart.daily_cost_by_project"),
+                 labels={"cost_usd": t("label.usd"), "day": ""})
     fig.update_layout(height=400, legend_title="")
+    _daily_xaxis(fig, daily["day"])
     st.plotly_chart(fig, width="stretch")
 
 
 def tab_models(conn, f: Filters):
     df = by_model(conn, f)
     if df.empty:
-        st.info("No data.")
+        st.info(t("label.no_data"))
         return
 
-    # token type breakdown
     token_cols = ["input_tokens", "output_tokens", "cache_read",
                   "cache_create_5m", "cache_create_1h"]
     df_long = df.melt(id_vars="model", value_vars=token_cols,
                       var_name="token_type", value_name="tokens")
+    tt_map = {
+        "input_tokens": t("tt.input"),
+        "output_tokens": t("tt.output"),
+        "cache_read": t("tt.cache_read"),
+        "cache_create_5m": t("tt.cache_create_5m"),
+        "cache_create_1h": t("tt.cache_create_1h"),
+    }
+    df_long["token_type"] = df_long["token_type"].map(tt_map)
     fig = px.bar(df_long, x="model", y="tokens", color="token_type",
-                 title="Token usage by model",
-                 labels={"tokens": "tokens", "model": ""})
+                 title=t("chart.tokens_by_model"),
+                 labels={"tokens": t("label.tokens"), "model": ""})
     fig.update_layout(height=380, legend_title="")
     st.plotly_chart(fig, width="stretch")
 
@@ -325,8 +407,8 @@ def tab_models(conn, f: Filters):
     with c1:
         fig2 = px.bar(df.sort_values("cost_usd", ascending=True),
                       x="cost_usd", y="model", orientation="h",
-                      title="Cost by model",
-                      labels={"cost_usd": "USD", "model": ""})
+                      title=t("chart.cost_by_model"),
+                      labels={"cost_usd": t("label.usd"), "model": ""})
         fig2.update_layout(height=300)
         st.plotly_chart(fig2, width="stretch")
     with c2:
@@ -338,9 +420,9 @@ def tab_models(conn, f: Filters):
             df_eff[["model", "total_tokens", "cost_usd", "usd_per_mtok", "messages"]],
             width="stretch", hide_index=True,
             column_config={
-                "cost_usd": st.column_config.NumberColumn("cost (USD)", format="$%.2f"),
-                "usd_per_mtok": st.column_config.NumberColumn("$/M token (blended)", format="$%.3f"),
-                "total_tokens": st.column_config.NumberColumn(format="%d"),
+                "cost_usd": st.column_config.NumberColumn(t("col.cost_usd"), format="$%.2f"),
+                "usd_per_mtok": st.column_config.NumberColumn(t("col.usd_per_mtok"), format="$%.3f"),
+                "total_tokens": st.column_config.NumberColumn(t("col.total_tokens"), format="%d"),
             },
         )
 
@@ -348,67 +430,66 @@ def tab_models(conn, f: Filters):
 def tab_actions(conn, f: Filters):
     df = tool_calls_by_day(conn, f)
     if df.empty:
-        st.info("No tool calls in range.")
+        st.info(t("label.no_tool_calls"))
         return
     df["day"] = pd.to_datetime(df["day"])
 
     fig = px.bar(df, x="day", y="calls", color="tool_name",
-                 title="Tool calls per day",
-                 labels={"calls": "calls", "day": ""})
+                 title=t("chart.tool_calls_per_day"),
+                 labels={"calls": t("label.calls"), "day": ""})
     fig.update_layout(height=380, legend_title="")
+    _daily_xaxis(fig, df["day"])
     st.plotly_chart(fig, width="stretch")
 
-    # rejection rate per day
     daily = df.groupby("day", as_index=False).agg(calls=("calls", "sum"),
                                                   rejected=("rejected", "sum"))
     daily["rejection_rate_pct"] = (daily["rejected"] / daily["calls"] * 100).fillna(0)
     c1, c2 = st.columns(2)
     with c1:
         fig2 = px.line(daily, x="day", y="rejection_rate_pct",
-                       markers=True, title="Rejection rate (%)",
+                       markers=True, title=t("chart.rejection_rate"),
                        labels={"rejection_rate_pct": "%", "day": ""})
-        fig2.update_layout(height=300)
+        fig2.update_layout(height=300, yaxis_range=[0, max(5, daily["rejection_rate_pct"].max() * 1.2)])
+        _daily_xaxis(fig2, daily["day"])
         st.plotly_chart(fig2, width="stretch")
     with c2:
         pm = permission_mode_breakdown(conn, f)
         if not pm.empty:
+            pm = pm.copy()
+            pm["permission_mode"] = pm["permission_mode"].apply(
+                lambda m: t(f"pm.{m}") if t(f"pm.{m}") != f"pm.{m}" else m
+            )
             fig3 = px.pie(pm, names="permission_mode", values="calls",
-                          title="Permission mode mix", hole=0.4)
+                          title=t("chart.permission_mode_mix"), hole=0.4)
             fig3.update_layout(height=300)
             st.plotly_chart(fig3, width="stretch")
 
-    # estimated approvals: tool calls with permission_mode=default and not rejected
-    est = conn.execute("""
-        SELECT ts::DATE AS day,
-               SUM(CASE WHEN permission_mode = 'default' AND NOT rejected THEN 1 ELSE 0 END) AS estimated_approvals,
-               SUM(CASE WHEN permission_mode != 'default' AND NOT rejected THEN 1 ELSE 0 END) AS auto_approved,
-               SUM(CASE WHEN rejected THEN 1 ELSE 0 END) AS rejected
-        FROM tool_uses
-        WHERE ts BETWEEN ? AND ?
-        GROUP BY 1
-        ORDER BY 1
-    """, [f.date_from, f.date_to]).fetchdf()
+    est = approvals_by_day(conn, f)
     if not est.empty:
         est["day"] = pd.to_datetime(est["day"])
         est_long = est.melt(id_vars="day", var_name="outcome", value_name="count")
+        outcome_map = {
+            "estimated_approvals": t("outcome.estimated_approvals"),
+            "auto_approved": t("outcome.auto_approved"),
+            "rejected": t("outcome.rejected"),
+        }
+        est_long["outcome"] = est_long["outcome"].map(outcome_map)
         fig4 = px.bar(est_long, x="day", y="count", color="outcome",
-                      title="Estimated approvals per day (default mode = clicked yes)",
-                      labels={"count": "tool calls", "day": ""},
-                      color_discrete_map={"estimated_approvals": "#4c78a8",
-                                          "auto_approved": "#9ecae9",
-                                          "rejected": "#e15759"})
+                      title=t("chart.estimated_approvals"),
+                      labels={"count": t("label.tool_calls"), "day": ""},
+                      color_discrete_map={outcome_map["estimated_approvals"]: "#4c78a8",
+                                          outcome_map["auto_approved"]: "#9ecae9",
+                                          outcome_map["rejected"]: "#e15759"})
         fig4.update_layout(height=360, legend_title="")
+        _daily_xaxis(fig4, est_long["day"])
         st.plotly_chart(fig4, width="stretch")
-        st.caption(
-            "‘estimated_approvals’ counts tool calls made while permissionMode=default — "
-            "those would have shown a Yes/No prompt. Doesn’t account for per-tool rules in settings.json."
-        )
+        st.caption(t("label.approvals_caption"))
 
 
 def tab_sessions(conn, f: Filters):
     df = sessions_table(conn, f)
     if df.empty:
-        st.info("No sessions in range.")
+        st.info(t("label.no_sessions"))
         return
     df["project"] = df["project_path"].apply(lambda p: project_label(p, 30))
     df_disp = df[[
@@ -421,32 +502,32 @@ def tab_sessions(conn, f: Filters):
         width="stretch",
         hide_index=True,
         column_config={
-            "start_ts": st.column_config.DatetimeColumn("start", format="YYYY-MM-DD HH:mm"),
-            "duration_minutes": st.column_config.NumberColumn("duration (min)", format="%.1f"),
-            "cost_usd": st.column_config.NumberColumn("cost (USD)", format="$%.2f"),
+            "start_ts": st.column_config.DatetimeColumn(t("col.start"), format="YYYY-MM-DD HH:mm"),
+            "duration_minutes": st.column_config.NumberColumn(t("col.duration"), format="%.1f"),
+            "cost_usd": st.column_config.NumberColumn(t("col.cost_usd"), format="$%.2f"),
             "tokens": st.column_config.NumberColumn(format="%d"),
             "messages": st.column_config.NumberColumn(format="%d"),
-            "tool_calls": st.column_config.NumberColumn("tools", format="%d"),
-            "rejected": st.column_config.NumberColumn("rej", format="%d"),
+            "tool_calls": st.column_config.NumberColumn(t("col.tools"), format="%d"),
+            "rejected": st.column_config.NumberColumn(t("col.rej"), format="%d"),
             "session_id": st.column_config.TextColumn(width="small"),
         },
     )
-    st.caption(f"{len(df)} sessions · click a column header to sort")
+    st.caption(t("label.sessions_caption", n=len(df)))
 
 
-# ---------- main ----------
 
 def main():
     conn = get_conn()
     f, meta = render_sidebar(conn)
 
-    st.title("📊 Claude Code usage")
+    st.title("📊 " + t("app.title"))
     has_data = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] > 0
     if not has_data:
-        st.warning("No data yet. Click **↻ Refresh data** in the sidebar to parse transcripts from `~/.claude/projects/`.")
+        st.warning(t("label.warn_no_data"))
         return
 
-    tabs = st.tabs(["Overview", "Time", "Projects", "Models", "Actions", "Sessions"])
+    tabs = st.tabs([t("tab.overview"), t("tab.time"), t("tab.projects"),
+                    t("tab.models"), t("tab.actions"), t("tab.sessions")])
     with tabs[0]:
         tab_overview(conn, f)
     with tabs[1]:

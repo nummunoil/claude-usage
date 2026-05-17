@@ -1,9 +1,3 @@
-"""Pricing layer: load CSV into DuckDB, expose cost SQL fragments.
-
-Prices are USD per 1M tokens. Update prices.csv when Anthropic changes pricing.
-Unknown models fall back to claude-opus-4-7 row (best-effort) and are reported in
-the UI as "unpriced models" so the user can add them.
-"""
 from __future__ import annotations
 
 import csv
@@ -14,7 +8,7 @@ import duckdb
 
 def load_prices_csv(csv_path: Path) -> list[dict]:
     rows: list[dict] = []
-    with csv_path.open() as fh:
+    with csv_path.open(encoding="utf-8") as fh:
         reader = csv.DictReader(fh)
         for r in reader:
             rows.append(
@@ -30,8 +24,6 @@ def load_prices_csv(csv_path: Path) -> list[dict]:
     return rows
 
 
-# SQL fragment computing cost in USD for a row of `messages` joined with `prices`.
-# Use as: SELECT m.*, {COST_EXPR} AS cost_usd FROM messages m LEFT JOIN prices p ...
 COST_EXPR = """
 COALESCE(
     (m.input_tokens     * p.input_per_mtok            ) / 1e6
@@ -44,7 +36,7 @@ COALESCE(
 
 
 def costed_messages_view(conn: duckdb.DuckDBPyConnection) -> None:
-    """Create/replace a view `messages_priced` joining messages × prices with cost."""
+    # Excludes `<synthetic>` (cancel/interrupt placeholders, zero tokens).
     conn.execute(
         f"""
         CREATE OR REPLACE VIEW messages_priced AS
@@ -54,6 +46,7 @@ def costed_messages_view(conn: duckdb.DuckDBPyConnection) -> None:
             (p.model IS NULL) AS unpriced
         FROM messages m
         LEFT JOIN prices p ON p.model = m.model
+        WHERE COALESCE(m.model, '') <> '<synthetic>'
         """
     )
 
@@ -66,7 +59,9 @@ def unpriced_models(conn: duckdb.DuckDBPyConnection) -> list[str]:
             SELECT DISTINCT m.model
             FROM messages m
             LEFT JOIN prices p ON p.model = m.model
-            WHERE p.model IS NULL AND m.model IS NOT NULL
+            WHERE p.model IS NULL
+              AND m.model IS NOT NULL
+              AND m.model <> '<synthetic>'
             """
         ).fetchall()
     ]
